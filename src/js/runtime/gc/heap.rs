@@ -1,4 +1,6 @@
-use std::{alloc::Layout, mem::size_of, ops::Range, ptr::NonNull};
+#[cfg(not(any(unix, windows)))]
+use std::alloc::Layout;
+use std::{mem::size_of, ops::Range, ptr::NonNull};
 
 #[cfg(feature = "alloc_error")]
 use crate::runtime::alloc_error::AllocError;
@@ -46,6 +48,7 @@ pub struct Heap {
     next_heap_start: *const u8,
     // Pointer to the end of the next semispace
     next_heap_end: *const u8,
+    #[cfg(not(any(unix, windows)))]
     layout: Layout,
 
     #[cfg(feature = "gc_stress_test")]
@@ -63,10 +66,21 @@ const HEAP_ITEM_ALIGNMENT: usize = std::mem::size_of::<HeapItemAlignmentType>();
 
 impl Heap {
     pub fn new(initial_size: usize) -> Heap {
-        // Create uninitialized buffer of memory for heap
+        // Reserve and commit an OS virtual memory region aligned to `HEAP_ALIGNMENT` (4 GiB)
+        // directly via mmap / VirtualAlloc so Brimstone works reliably on macOS libmalloc,
+        // Windows, and custom global allocators without requiring jemalloc.
         unsafe {
+            #[cfg(not(any(unix, windows)))]
             let layout = Layout::from_size_align(initial_size, HEAP_ALIGNMENT).unwrap();
-            let heap_start = std::alloc::alloc(layout);
+            #[cfg(not(any(unix, windows)))]
+            let heap_start = {
+                let ptr = std::alloc::alloc(layout);
+                assert!(!ptr.is_null(), "failed to allocate {initial_size}-byte Brimstone heap");
+                ptr
+            };
+            #[cfg(any(unix, windows))]
+            let heap_start = alloc_aligned_heap(initial_size, HEAP_ALIGNMENT);
+
             let heap_end = heap_start.add(initial_size);
 
             HeapInfo::from_raw_heap_ptr(heap_start).init();
@@ -77,6 +91,7 @@ impl Heap {
                 // Permanent region is empty to start
                 permanent_start: NonNull::dangling().as_ptr(),
                 permanent_end: NonNull::dangling().as_ptr(),
+                #[cfg(not(any(unix, windows)))]
                 layout,
                 // Semispaces initialized below
                 start: std::ptr::null(),
@@ -396,7 +411,138 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.heap_start as *mut u8, self.layout) };
+        #[cfg(any(unix, windows))]
+        unsafe {
+            dealloc_aligned_heap(self.heap_start.cast_mut(), self.heap_size());
+        }
+        #[cfg(not(any(unix, windows)))]
+        unsafe {
+            std::alloc::dealloc(self.heap_start as *mut u8, self.layout);
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn alloc_aligned_heap(size: usize, align: usize) -> *mut u8 {
+    let reserve_size = size
+        .checked_add(align)
+        .expect("Brimstone heap reservation size overflow");
+    // Reserve virtual address space with PROT_NONE (commits zero physical pages), trim the
+    // unaligned head/tail, then commit only the aligned `[aligned, aligned + size)` window.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            reserve_size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert!(
+        base != libc::MAP_FAILED,
+        "mmap failed reserving {reserve_size} bytes for Brimstone heap"
+    );
+
+    let base_addr = base as usize;
+    let aligned_addr = align_up(base_addr, align);
+    let prefix = aligned_addr - base_addr;
+    if prefix > 0 {
+        unsafe {
+            libc::munmap(base, prefix);
+        }
+    }
+    let suffix = (base_addr + reserve_size) - (aligned_addr + size);
+    if suffix > 0 {
+        unsafe {
+            libc::munmap((aligned_addr + size) as *mut libc::c_void, suffix);
+        }
+    }
+
+    let aligned_ptr = aligned_addr as *mut libc::c_void;
+    let rc = unsafe { libc::mprotect(aligned_ptr, size, libc::PROT_READ | libc::PROT_WRITE) };
+    if rc != 0 {
+        unsafe {
+            libc::munmap(aligned_ptr, size);
+        }
+        panic!("mprotect failed committing {size}-byte Brimstone heap");
+    }
+
+    aligned_ptr as *mut u8
+}
+
+#[cfg(unix)]
+unsafe fn dealloc_aligned_heap(ptr: *mut u8, size: usize) {
+    unsafe {
+        libc::munmap(ptr as *mut libc::c_void, size);
+    }
+}
+
+#[cfg(windows)]
+mod win32_vm {
+    use std::ffi::c_void;
+
+    pub const MEM_COMMIT: u32 = 0x0000_1000;
+    pub const MEM_RESERVE: u32 = 0x0000_2000;
+    pub const MEM_RELEASE: u32 = 0x0000_8000;
+    pub const PAGE_NOACCESS: u32 = 0x01;
+    pub const PAGE_READWRITE: u32 = 0x04;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+        pub fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+unsafe fn alloc_aligned_heap(size: usize, align: usize) -> *mut u8 {
+    use std::ffi::c_void;
+    use win32_vm::*;
+
+    let reserve_size = size
+        .checked_add(align)
+        .expect("Brimstone heap reservation size overflow");
+
+    for _ in 0..32 {
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null_mut(), reserve_size, MEM_RESERVE, PAGE_NOACCESS)
+        };
+        assert!(
+            !base.is_null(),
+            "VirtualAlloc failed reserving {reserve_size} bytes for Brimstone heap"
+        );
+        let aligned_addr = align_up(base as usize, align);
+        unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+        let committed = unsafe {
+            VirtualAlloc(
+                aligned_addr as *mut c_void,
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if !committed.is_null() {
+            debug_assert_eq!((committed as usize) & (align - 1), 0);
+            return committed as *mut u8;
+        }
+    }
+
+    panic!("VirtualAlloc failed to commit {size}-byte {align}-aligned Brimstone heap after retries");
+}
+
+#[cfg(windows)]
+unsafe fn dealloc_aligned_heap(ptr: *mut u8, _size: usize) {
+    use std::ffi::c_void;
+    unsafe {
+        win32_vm::VirtualFree(ptr as *mut c_void, 0, win32_vm::MEM_RELEASE);
     }
 }
 
@@ -454,5 +600,46 @@ impl HeapInfo {
 
     pub fn handle_context(&mut self) -> &mut HandleContext {
         &mut self.handle_context
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::{options::OptionsBuilder, wtf_8::Wtf8String},
+        parser::source::Source,
+        runtime::ContextBuilder,
+    };
+    use std::rc::Rc;
+
+    #[test]
+    fn os_vm_heap_is_4gib_aligned_and_gc_runs_cleanly() {
+        let heap = Heap::new(4 * 1024 * 1024);
+        assert_eq!((heap.heap_start() as usize) & (HEAP_ALIGNMENT - 1), 0);
+        drop(heap);
+
+        let options = OptionsBuilder::new()
+            .min_heap_size(4 * 1024 * 1024)
+            .max_heap_size(16 * 1024 * 1024)
+            .expose_gc(true)
+            .build()
+            .unwrap();
+        let mut cx = ContextBuilder::new()
+            .set_options(Rc::new(options))
+            .build()
+            .unwrap();
+        cx.initial_realm().install_optional_globals(cx).unwrap();
+
+        // Triggers GC while stack frames have null caches / constant_table slots.
+        let src = Source::new_for_string(
+            "gc_test.js",
+            Wtf8String::from_str(
+                "gc.run(); var a = []; for (var i = 0; i < 40000; i++) a.push('x' + i); gc.run();",
+            ),
+        )
+        .unwrap();
+        assert!(cx.evaluate_script(Rc::new(src)).is_ok());
+        cx.drop();
     }
 }

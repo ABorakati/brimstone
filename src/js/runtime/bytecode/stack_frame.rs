@@ -311,10 +311,18 @@ impl StackFrame {
             visitor.visit_value(register);
         }
 
-        visitor.visit_pointer(self.closure_mut());
-        visitor.visit_pointer(self.constant_table_mut());
-        visitor.visit_pointer(self.caches_mut());
-        visitor.visit_pointer(self.scope_mut());
+        if !self.slot::<*const u8>(CLOSURE_SLOT_INDEX).is_null() {
+            visitor.visit_pointer(self.closure_mut());
+        }
+        if !self.slot::<*const u8>(CONSTANT_TABLE_SLOT_INDEX).is_null() {
+            visitor.visit_pointer(self.constant_table_mut());
+        }
+        if !self.slot::<*const u8>(CACHES_SLOT_INDEX).is_null() {
+            visitor.visit_pointer(self.caches_mut());
+        }
+        if !self.slot::<*const u8>(SCOPE_SLOT_INDEX).is_null() {
+            visitor.visit_pointer(self.scope_mut());
+        }
     }
 }
 

@@ -45,8 +45,11 @@ icu_provider_adapters.workspace = true
 zerotrie.workspace = true
 zerovec.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 
 [features]
 default = ["jemalloc"]
@@ -57,7 +60,7 @@ gc_stress_test = []
 # Collect handle use statistics
 handle_stats = []
 # Use the jemalloc allocator
-jemalloc = []
+jemalloc = ["dep:tikv-jemallocator"]
 # Do not use the jemalloc allocator, overrides the `jemalloc` feature
 no_jemalloc = []
 # Return allocation errors instead of panicking
